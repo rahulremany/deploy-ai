@@ -1,0 +1,252 @@
+# Deploy.ai Docker Compose Configuration
+# Production-ready multi-service setup with GPU support
+
+services:
+  # Redis for caching and message broker
+  redis:
+    image: redis:7-alpine
+    container_name: deploy-ai-redis
+    restart: unless-stopped
+    command: redis-server --appendonly yes --maxmemory 1gb --maxmemory-policy allkeys-lru
+    ports:
+      - "6380:6379"
+    volumes:
+      - redis_data:/data
+      - ./redis.conf:/usr/local/etc/redis/redis.conf:ro
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+    networks:
+      - deploy-ai-network
+
+  # Main FastAPI application
+  api:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: api-server
+      args:
+        GPU_ENABLED: ${GPU_ENABLED:-false}
+    container_name: deploy-ai-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - ../.env
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - GPU_ENABLED=${GPU_ENABLED:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - ENVIRONMENT=${ENVIRONMENT:-development}
+      - CACHE_MODELS_ON_START=${CACHE_MODELS_ON_START:-false}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    volumes:
+      - model_cache:/app/models
+      - app_logs:/app/logs
+      - ../app:/app/app:ro  # Mount source for development
+    depends_on:
+      redis:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+    networks:
+      - deploy-ai-network
+    # GPU support (comment out on non-NVIDIA systems)
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: ${GPU_COUNT:-0}
+    #           capabilities: [gpu]
+
+  # Celery worker for background tasks
+  worker:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: celery-worker
+      args:
+        GPU_ENABLED: ${GPU_ENABLED:-false}
+    container_name: deploy-ai-worker
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - GPU_ENABLED=${GPU_ENABLED:-false}
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+      - WORKERS=${CELERY_WORKERS:-2}
+      - OPENAI_API_KEY=${OPENAI_API_KEY}
+    volumes:
+      - model_cache:/app/models
+      - app_logs:/app/logs
+      - ../app:/app/app:ro  # Mount source for development
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - deploy-ai-network
+    deploy:
+      replicas: ${WORKER_REPLICAS:-1}
+      # GPU support (comment out on non-NVIDIA systems)
+      # resources:
+      #   reservations:
+      #     devices:
+      #       - driver: nvidia
+      #         count: ${GPU_COUNT:-0}
+      #         capabilities: [gpu]
+
+  # Celery beat scheduler
+  beat:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: celery-beat
+    container_name: deploy-ai-beat
+    restart: unless-stopped
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - CELERY_BROKER_URL=redis://redis:6379/0
+      - CELERY_RESULT_BACKEND=redis://redis:6379/0
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - app_logs:/app/logs
+      - beat_schedule:/tmp
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - deploy-ai-network
+
+  # Monitoring dashboard
+  monitoring:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+      target: monitoring-dashboard
+    container_name: deploy-ai-monitoring
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    environment:
+      - REDIS_URL=redis://redis:6379/0
+      - LOG_LEVEL=${LOG_LEVEL:-info}
+    volumes:
+      - app_logs:/app/logs
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - deploy-ai-network
+
+  # Flower for Celery monitoring
+  flower:
+    build:
+      context: ..
+      dockerfile: docker/Dockerfile
+    container_name: deploy-ai-flower
+    restart: unless-stopped
+    ports:
+      - "5555:5555"
+    environment:
+      - CELERY_BROKER_URL=redis://redis:6379/0
+    command: ["flower"]
+    depends_on:
+      redis:
+        condition: service_healthy
+    networks:
+      - deploy-ai-network
+    profiles:
+      - monitoring
+
+  # NGINX reverse proxy and load balancer
+  nginx:
+    image: nginx:alpine
+    container_name: deploy-ai-nginx
+    restart: unless-stopped
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./nginx.conf:/etc/nginx/nginx.conf:ro
+      - ./ssl:/etc/nginx/ssl:ro
+      - nginx_logs:/var/log/nginx
+    depends_on:
+      - api
+      - monitoring
+    networks:
+      - deploy-ai-network
+    profiles:
+      - production
+
+  # Prometheus for metrics collection
+  prometheus:
+    image: prom/prometheus:latest
+    container_name: deploy-ai-prometheus
+    restart: unless-stopped
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    command:
+      - '--config.file=/etc/prometheus/prometheus.yml'
+      - '--storage.tsdb.path=/prometheus'
+      - '--web.console.libraries=/etc/prometheus/console_libraries'
+      - '--web.console.templates=/etc/prometheus/consoles'
+      - '--storage.tsdb.retention.time=200h'
+      - '--web.enable-lifecycle'
+    networks:
+      - deploy-ai-network
+    profiles:
+      - monitoring
+
+  # Grafana for visualization
+  grafana:
+    image: grafana/grafana:latest
+    container_name: deploy-ai-grafana
+    restart: unless-stopped
+    ports:
+      - "3000:3000"
+    environment:
+      - GF_SECURITY_ADMIN_PASSWORD=${GRAFANA_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./grafana/dashboards:/etc/grafana/provisioning/dashboards:ro
+      - ./grafana/datasources:/etc/grafana/provisioning/datasources:ro
+    networks:
+      - deploy-ai-network
+    profiles:
+      - monitoring
+
+volumes:
+  redis_data:
+    driver: local
+  model_cache:
+    driver: local
+  app_logs:
+    driver: local
+  beat_schedule:
+    driver: local
+  nginx_logs:
+    driver: local
+  prometheus_data:
+    driver: local
+  grafana_data:
+    driver: local
+
+networks:
+  deploy-ai-network:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.20.0.0/16

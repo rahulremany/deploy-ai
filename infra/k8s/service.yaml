@@ -1,0 +1,206 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: deploy-ai-service
+  labels:
+    app: deploy-ai
+    component: inference
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 80
+    targetPort: 8000
+    protocol: TCP
+    name: http
+  - port: 8001
+    targetPort: 8001
+    protocol: TCP
+    name: websocket
+  selector:
+    app: deploy-ai
+    component: inference
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: redis-service
+  labels:
+    app: deploy-ai
+    component: redis
+spec:
+  type: ClusterIP
+  ports:
+  - port: 6379
+    targetPort: 6379
+    protocol: TCP
+  selector:
+    app: deploy-ai
+    component: redis
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: monitoring-service
+  labels:
+    app: deploy-ai
+    component: monitoring
+spec:
+  type: LoadBalancer
+  ports:
+  - port: 8080
+    targetPort: 8080
+    protocol: TCP
+    name: dashboard
+  selector:
+    app: deploy-ai
+    component: monitoring
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-cache-pvc
+spec:
+  accessModes:
+    - ReadWriteMany
+  resources:
+    requests:
+      storage: 50Gi
+  storageClassName: fast-ssd
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: redis-pvc
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 10Gi
+  storageClassName: fast-ssd
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: deploy-ai-hpa
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: deploy-ai-inference
+  minReplicas: 2
+  maxReplicas: 10
+  metrics:
+  - type: Resource
+    resource:
+      name: cpu
+      target:
+        type: Utilization
+        averageUtilization: 70
+  - type: Resource
+    resource:
+      name: memory
+      target:
+        type: Utilization
+        averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+      - type: Percent
+        value: 100
+        periodSeconds: 15
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+      - type: Percent
+        value: 50
+        periodSeconds: 60
+
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: deploy-ai-ingress
+  annotations:
+    kubernetes.io/ingress.class: "nginx"
+    nginx.ingress.kubernetes.io/websocket-services: "deploy-ai-service"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    cert-manager.io/cluster-issuer: "letsencrypt-prod"
+spec:
+  tls:
+  - hosts:
+    - api.deploy-ai.com
+    secretName: deploy-ai-tls
+  rules:
+  - host: api.deploy-ai.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: deploy-ai-service
+            port:
+              number: 80
+      - path: /ws
+        pathType: Prefix
+        backend:
+          service:
+            name: deploy-ai-service
+            port:
+              number: 8001
+  - host: monitoring.deploy-ai.com
+    http:
+      paths:
+      - path: /
+        pathType: Prefix
+        backend:
+          service:
+            name: monitoring-service
+            port:
+              number: 8080
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: deploy-ai-config
+data:
+  app_config.yaml: |
+    api:
+      title: "Deploy.ai LLM Control Platform"
+      version: "1.0.0"
+      debug: false
+      cors_origins:
+        - "https://deploy-ai.com"
+        - "https://monitoring.deploy-ai.com"
+    
+    models:
+      gpt4:
+        endpoint: "https://api.openai.com/v1/chat/completions"
+        max_tokens: 4096
+        temperature: 0.7
+      
+      claude:
+        endpoint: "https://api.anthropic.com/v1/messages"
+        max_tokens: 4096
+        temperature: 0.7
+    
+    caching:
+      ttl: 3600  # 1 hour
+      max_size: 1000
+    
+    monitoring:
+      metrics_interval: 30
+      log_level: "INFO"
+      
+    gpu:
+      memory_fraction: 0.8
+      allow_growth: true

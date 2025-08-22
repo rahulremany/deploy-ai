@@ -1,0 +1,216 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deploy-ai-inference
+  labels:
+    app: deploy-ai
+    component: inference
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: deploy-ai
+      component: inference
+  template:
+    metadata:
+      labels:
+        app: deploy-ai
+        component: inference
+    spec:
+      containers:
+      - name: deploy-ai-api
+        image: deploy-ai:latest
+        ports:
+        - containerPort: 8000
+          name: http
+        - containerPort: 8001
+          name: websocket
+        env:
+        - name: REDIS_URL
+          value: "redis://redis-service:6379"
+        - name: CELERY_BROKER_URL
+          value: "redis://redis-service:6379/0"
+        - name: CELERY_RESULT_BACKEND
+          value: "redis://redis-service:6379/0"
+        - name: GPU_ENABLED
+          value: "true"
+        resources:
+          requests:
+            memory: "2Gi"
+            cpu: "1000m"
+            nvidia.com/gpu: 1
+          limits:
+            memory: "4Gi"
+            cpu: "2000m"
+            nvidia.com/gpu: 1
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 30
+          periodSeconds: 10
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          initialDelaySeconds: 5
+          periodSeconds: 5
+        volumeMounts:
+        - name: model-cache
+          mountPath: /app/models
+        - name: logs
+          mountPath: /app/logs
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache-pvc
+      - name: logs
+        emptyDir: {}
+      nodeSelector:
+        accelerator: nvidia-tesla-t4
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deploy-ai-celery-worker
+  labels:
+    app: deploy-ai
+    component: celery-worker
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: deploy-ai
+      component: celery-worker
+  template:
+    metadata:
+      labels:
+        app: deploy-ai
+        component: celery-worker
+    spec:
+      containers:
+      - name: celery-worker
+        image: deploy-ai:latest
+        command: ["celery", "-A", "app.workers.tasks", "worker", "--loglevel=info", "--concurrency=2"]
+        env:
+        - name: REDIS_URL
+          value: "redis://redis-service:6379"
+        - name: CELERY_BROKER_URL
+          value: "redis://redis-service:6379/0"
+        - name: CELERY_RESULT_BACKEND
+          value: "redis://redis-service:6379/0"
+        - name: GPU_ENABLED
+          value: "true"
+        resources:
+          requests:
+            memory: "1Gi"
+            cpu: "500m"
+            nvidia.com/gpu: 1
+          limits:
+            memory: "2Gi"
+            cpu: "1000m"
+            nvidia.com/gpu: 1
+        volumeMounts:
+        - name: model-cache
+          mountPath: /app/models
+      volumes:
+      - name: model-cache
+        persistentVolumeClaim:
+          claimName: model-cache-pvc
+      nodeSelector:
+        accelerator: nvidia-tesla-t4
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: redis
+  labels:
+    app: deploy-ai
+    component: redis
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: deploy-ai
+      component: redis
+  template:
+    metadata:
+      labels:
+        app: deploy-ai
+        component: redis
+    spec:
+      containers:
+      - name: redis
+        image: redis:7-alpine
+        ports:
+        - containerPort: 6379
+        command:
+          - redis-server
+          - --appendonly
+          - "yes"
+          - --maxmemory
+          - "1gb"
+          - --maxmemory-policy
+          - "allkeys-lru"
+        resources:
+          requests:
+            memory: "512Mi"
+            cpu: "250m"
+          limits:
+            memory: "1Gi"
+            cpu: "500m"
+        volumeMounts:
+        - name: redis-data
+          mountPath: /data
+      volumes:
+      - name: redis-data
+        persistentVolumeClaim:
+          claimName: redis-pvc
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: deploy-ai-monitoring
+  labels:
+    app: deploy-ai
+    component: monitoring
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: deploy-ai
+      component: monitoring
+  template:
+    metadata:
+      labels:
+        app: deploy-ai
+        component: monitoring
+    spec:
+      containers:
+      - name: monitoring-dashboard
+        image: deploy-ai:latest
+        command: ["python", "-m", "app.monitoring.dashboard"]
+        ports:
+        - containerPort: 8080
+          name: dashboard
+        env:
+        - name: REDIS_URL
+          value: "redis://redis-service:6379"
+        resources:
+          requests:
+            memory: "256Mi"
+            cpu: "100m"
+          limits:
+            memory: "512Mi"
+            cpu: "200m"
